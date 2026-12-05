@@ -139,3 +139,7 @@ Remote servers are reached with `url`, optionally over SSE with custom headers. 
       Authorization: Bearer ${{ secrets.MCP_TOKEN }}
     webhook: ${{ secrets.WEBHOOK_URL }}
 ```
+
+## License
+
+MIT, see [LICENSE](./LICENSE). The bundled `dist/index.js` includes third-party packages; their license texts are in [dist/licenses.txt](./dist/licenses.txt).
