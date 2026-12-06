@@ -25573,6 +25573,8 @@ const CSI_SEQUENCE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
 const OTHER_ESCAPE = /\x1b.?/g;
 const CONTROL_CHARS = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
 const MARKDOWN_SPECIAL = /[\\`[\]<>|!]/g;
+const AUTOLINK_TRIGGER = /@|:(?=\/\/)|(?<=www)\./gi;
+const ZERO_WIDTH_SPACE = "&#8203;";
 /**
 * Removes terminal escape sequences and control characters.
 *
@@ -25591,7 +25593,9 @@ function sanitizeText(input) {
 *
 * Control sequences are removed, line breaks collapse to spaces so the text
 * cannot start a new block, and the metacharacters that open HTML, code,
-* links, images or table cells are backslash-escaped. Emphasis markers are
+* links, images or table cells are backslash-escaped. Mentions and bare
+* URLs are broken up so GitHub does not notify anyone or link anywhere on a
+* server's behalf. Emphasis markers are
 * deliberately not escaped: they cannot hide content, and escaping them
 * would mangle every snake_case name.
 *
@@ -25599,7 +25603,7 @@ function sanitizeText(input) {
 * @returns Escaped text that renders literally.
 */
 function escapeMarkdown(input) {
-	return sanitizeText(input).replace(/[\n\t]+/g, " ").replace(MARKDOWN_SPECIAL, "\\$&");
+	return sanitizeText(input).replace(/[\n\t]+/g, " ").replace(/&/g, "&amp;").replace(MARKDOWN_SPECIAL, "\\$&").replace(AUTOLINK_TRIGGER, (m) => m === "." ? `${ZERO_WIDTH_SPACE}.` : `${m}${ZERO_WIDTH_SPACE}`);
 }
 /**
 * Longest run of consecutive backticks in a string.
@@ -25856,6 +25860,85 @@ function resolveCommandString(commandString, extraArgs) {
 	} : { command };
 }
 /**
+* Canonical JSON for structural comparison, independent of key order.
+*
+* @param value - Any JSON-compatible value.
+* @returns Stable string form.
+*/
+function canonical(value) {
+	return JSON.stringify(sortKeys(value));
+}
+/**
+* Checks that a value is a schema object, not a boolean schema, null or other malformed input.
+*
+* @param value - Any value found where a schema is expected.
+* @returns True if the value is a plain object.
+*/
+function isSchemaObject(value) {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+/**
+* Checks whether a change in `required` is already reported by property-level changes.
+*
+* A name that enters or leaves `required` is reported through its property:
+* as an added or removed property, or as a requiredness change when the
+* property exists on both sides and the caller reports those.
+*
+* @param before - The old schema.
+* @param after - The new schema.
+* @param sharedCovered - Whether requiredness changes of properties present on both sides are reported.
+* @returns True if every difference in `required` has a reported change.
+*/
+function requiredExplained(before, after, sharedCovered) {
+	const beforeRequired = requiredOf(before);
+	const afterRequired = requiredOf(after);
+	const beforeProps = propertiesOf(before);
+	const afterProps = propertiesOf(after);
+	return [...beforeRequired, ...afterRequired].every((name) => {
+		if (beforeRequired.has(name) === afterRequired.has(name)) return true;
+		const inBefore = Object.hasOwn(beforeProps, name);
+		const inAfter = Object.hasOwn(afterProps, name);
+		return inBefore !== inAfter || sharedCovered && inBefore && inAfter;
+	});
+}
+/**
+* Reports every keyword that differs between two schemas and that no rule classified.
+*
+* The rules compare a fixed set of keywords. Checking per keyword, rather
+* than once per tool, means a classified change cannot hide an unclassified
+* one next to it (for example a new parameter description behind a newly
+* added optional parameter).
+*
+* @param toolName - The tool name.
+* @param path - Path of the schema being compared.
+* @param before - The old schema.
+* @param after - The new schema.
+* @param changes - The changes the rules already produced for this schema.
+* @param sharedRequiredCovered - Whether requiredness changes of shared properties are among `changes`.
+* @returns One warning per unexplained keyword.
+*/
+function unclassifiedKeywords(toolName, path, before, after, changes, sharedRequiredCovered = true) {
+	const keys = /* @__PURE__ */ new Set([...Object.keys(before), ...Object.keys(after)]);
+	const result = [];
+	for (const key of keys) {
+		if (canonical(before[key]) === canonical(after[key])) continue;
+		const keyPath = `${path}.${key}`;
+		if (key === "required" ? requiredExplained(before, after, sharedRequiredCovered) : changes.some((c) => c.path === keyPath || c.path?.startsWith(`${keyPath}.`) === true || (key === "type" || key === "enum") && c.path === path && c.id.slice(c.id.lastIndexOf(".") + 1).startsWith(key))) continue;
+		result.push({
+			id: `tool.${toolName}.${keyPath}.unclassified`,
+			category: "tool",
+			name: toolName,
+			severity: "warning",
+			type: "modified",
+			message: `"${key}" changed at ${path} in ${toolName} in a way the diff engine does not classify`,
+			path: keyPath,
+			before: before[key],
+			after: after[key]
+		});
+	}
+	return result;
+}
+/**
 * Reads a schema's `properties` as a record, tolerating malformed input.
 *
 * @param schema - The schema.
@@ -25900,24 +25983,29 @@ function normalizeType(type) {
 /**
 * Checks if type `b` is a strict widening of type `a` (all of `a`'s types are in `b`, but `b` has more).
 *
+* An empty array means no `type` keyword, which accepts every type.
+*
 * @param a - The original type array.
 * @param b - The new type array.
-* @returns True if `b` is a strict superset of `a`.
+* @returns True if `b` accepts strictly more than `a`.
 */
 function isTypeWidened(a, b) {
+	if (a.length === 0) return false;
+	if (b.length === 0) return true;
 	if (b.length <= a.length) return false;
 	return a.every((t) => b.includes(t));
 }
 /**
 * Checks if type `b` is a strict narrowing of type `a` (all of `b`'s types are in `a`, but `a` has more).
 *
+* An empty array means no `type` keyword, which accepts every type.
+*
 * @param a - The original type array.
 * @param b - The new type array.
-* @returns True if `b` is a strict subset of `a`.
+* @returns True if `b` accepts strictly less than `a`.
 */
 function isTypeNarrowed(a, b) {
-	if (a.length <= b.length) return false;
-	return b.every((t) => a.includes(t));
+	return isTypeWidened(b, a);
 }
 /**
 * Compares a numeric constraint and determines if it was made stricter or more lenient.
@@ -25993,7 +26081,7 @@ function diffPropertyType(toolName, propPath, prop, beforeProp, afterProp) {
 		name: toolName,
 		severity: "safe",
 		type: "modified",
-		message: `Parameter "${prop}" type widened from ${beforeType.join(" | ")} to ${afterType.join(" | ")}`,
+		message: `Parameter "${prop}" type widened from ${beforeType.join(" | ")} to ${afterType.join(" | ") || "any"}`,
 		path: propPath,
 		before: beforeProp.type,
 		after: afterProp.type
@@ -26004,7 +26092,7 @@ function diffPropertyType(toolName, propPath, prop, beforeProp, afterProp) {
 		name: toolName,
 		severity: "breaking",
 		type: "modified",
-		message: `Parameter "${prop}" type narrowed from ${beforeType.join(" | ")} to ${afterType.join(" | ")}`,
+		message: `Parameter "${prop}" type narrowed from ${beforeType.join(" | ") || "any"} to ${afterType.join(" | ")}`,
 		path: propPath,
 		before: beforeProp.type,
 		after: afterProp.type
@@ -26099,7 +26187,7 @@ function diffPropertyEnum(toolName, propPath, prop, beforeProp, afterProp) {
 */
 function diffPropertyMetadata(toolName, propPath, prop, beforeProp, afterProp) {
 	const changes = [];
-	if (beforeProp.description !== afterProp.description && beforeProp.description !== void 0 && afterProp.description !== void 0) changes.push({
+	if (beforeProp.description !== afterProp.description) changes.push({
 		id: `tool.${toolName}.${propPath}.descriptionChanged`,
 		category: "tool",
 		name: toolName,
@@ -26110,7 +26198,7 @@ function diffPropertyMetadata(toolName, propPath, prop, beforeProp, afterProp) {
 		before: beforeProp.description,
 		after: afterProp.description
 	});
-	if (beforeProp.default !== void 0 && afterProp.default !== void 0 && JSON.stringify(beforeProp.default) !== JSON.stringify(afterProp.default)) changes.push({
+	if (JSON.stringify(beforeProp.default) !== JSON.stringify(afterProp.default)) changes.push({
 		id: `tool.${toolName}.${propPath}.defaultChanged`,
 		category: "tool",
 		name: toolName,
@@ -26223,9 +26311,10 @@ function diffPropertyRestrictions(toolName, propPath, prop, beforeProp, afterPro
 * @param prop - The property name.
 * @param beforeProp - The old property schema.
 * @param afterProp - The new property schema.
+* @param schemaKind - "inputSchema" or "outputSchema".
 * @returns Array of items-related schema changes.
 */
-function diffPropertyItems(toolName, propPath, prop, beforeProp, afterProp) {
+function diffPropertyItems(toolName, propPath, prop, beforeProp, afterProp, schemaKind) {
 	const beforeItems = beforeProp["items"];
 	const afterItems = afterProp["items"];
 	const itemsPath = `${propPath}.items`;
@@ -26252,7 +26341,32 @@ function diffPropertyItems(toolName, propPath, prop, beforeProp, afterProp) {
 		after: void 0
 	}];
 	if (beforeItems === void 0 || afterItems === void 0) return [];
-	return [...diffPropertyType(toolName, itemsPath, `${prop}[]`, beforeItems, afterItems), ...diffPropertyEnum(toolName, itemsPath, `${prop}[]`, beforeItems, afterItems)];
+	if (!isSchemaObject(beforeItems) || !isSchemaObject(afterItems)) return [];
+	return diffSubschema(toolName, itemsPath, `${prop}[]`, beforeItems, afterItems, schemaKind);
+}
+/**
+* Applies every keyword rule to one schema: a property, or the `items` of an array.
+*
+* @param toolName - The tool name.
+* @param path - The full path of the schema.
+* @param label - The name shown in messages (the property name, or `name[]` for items).
+* @param before - The old schema.
+* @param after - The new schema.
+* @param schemaKind - "inputSchema" or "outputSchema".
+* @returns Array of detected schema changes, exhaustive for this schema.
+*/
+function diffSubschema(toolName, path, label, before, after, schemaKind) {
+	const changes = [
+		...diffPropertyType(toolName, path, label, before, after),
+		...diffPropertyEnum(toolName, path, label, before, after),
+		...diffPropertyMetadata(toolName, path, label, before, after),
+		...diffPropertyConstraints(toolName, path, label, before, after),
+		...diffPropertyRestrictions(toolName, path, label, before, after),
+		...diffPropertyItems(toolName, path, label, before, after, schemaKind),
+		...diffStructure(toolName, before, after, schemaKind, path)
+	];
+	changes.push(...unclassifiedKeywords(toolName, path, before, after, changes));
+	return changes;
 }
 /**
 * Detects all modifications to a single property that exists in both schemas.
@@ -26294,14 +26408,7 @@ function diffPropertyModifications(toolName, prop, basePath, beforeProp, afterPr
 		before: "required",
 		after: "optional"
 	});
-	changes.push(...diffPropertyType(toolName, propPath, prop, beforeProp, afterProp));
-	changes.push(...diffPropertyEnum(toolName, propPath, prop, beforeProp, afterProp));
-	changes.push(...diffPropertyMetadata(toolName, propPath, prop, beforeProp, afterProp));
-	changes.push(...diffPropertyConstraints(toolName, propPath, prop, beforeProp, afterProp));
-	changes.push(...diffPropertyRestrictions(toolName, propPath, prop, beforeProp, afterProp));
-	changes.push(...diffPropertyItems(toolName, propPath, prop, beforeProp, afterProp));
-	if (beforeProp.properties !== void 0 || afterProp.properties !== void 0) changes.push(...diffSchemas(toolName, beforeProp, afterProp, schemaKind, propPath));
-	return changes;
+	return [...changes, ...diffSubschema(toolName, propPath, prop, beforeProp, afterProp, schemaKind)];
 }
 /**
 * Detects additionalProperties changes between two schemas.
@@ -26399,6 +26506,9 @@ function diffRemovedProperties(toolName, basePath, beforeProps, afterPropNames, 
 /**
 * Diffs two JSON Schemas for a single tool's input or output and produces SchemaChange entries.
 *
+* Exhaustive: every keyword that differs is either classified by a rule or
+* reported as an unclassified warning.
+*
 * @param toolName - The tool name (for change IDs and messages).
 * @param beforeSchema - The old schema.
 * @param afterSchema - The new schema.
@@ -26407,6 +26517,21 @@ function diffRemovedProperties(toolName, basePath, beforeProps, afterPropNames, 
 * @returns Array of detected schema changes.
 */
 function diffSchemas(toolName, beforeSchema, afterSchema, schemaKind, basePath = schemaKind) {
+	const changes = diffStructure(toolName, beforeSchema, afterSchema, schemaKind, basePath);
+	changes.push(...unclassifiedKeywords(toolName, basePath, beforeSchema, afterSchema, changes));
+	return changes;
+}
+/**
+* Diffs the object structure of two schemas: properties, `required` and `additionalProperties`.
+*
+* @param toolName - The tool name (for change IDs and messages).
+* @param beforeSchema - The old schema.
+* @param afterSchema - The new schema.
+* @param schemaKind - "inputSchema" or "outputSchema".
+* @param basePath - The path of the schema being compared.
+* @returns Array of detected schema changes.
+*/
+function diffStructure(toolName, beforeSchema, afterSchema, schemaKind, basePath) {
 	const beforeProps = propertiesOf(beforeSchema);
 	const afterProps = propertiesOf(afterSchema);
 	const beforeRequired = requiredOf(beforeSchema);
@@ -26418,7 +26543,20 @@ function diffSchemas(toolName, beforeSchema, afterSchema, schemaKind, basePath =
 		if (!afterPropNames.has(prop)) continue;
 		const beforeProp = beforeProps[prop];
 		const afterProp = afterProps[prop];
-		if (!beforeProp || !afterProp) continue;
+		if (!isSchemaObject(beforeProp) || !isSchemaObject(afterProp)) {
+			if (canonical(beforeProp) !== canonical(afterProp)) changes.push({
+				id: `tool.${toolName}.${basePath}.properties.${prop}.unclassified`,
+				category: "tool",
+				name: toolName,
+				severity: "warning",
+				type: "modified",
+				message: `Parameter "${prop}" changed in ${toolName} in a way the diff engine does not classify`,
+				path: `${basePath}.properties.${prop}`,
+				before: beforeProp,
+				after: afterProp
+			});
+			continue;
+		}
 		changes.push(...diffPropertyModifications(toolName, prop, basePath, beforeProp, afterProp, beforeRequired, afterRequired, schemaKind));
 	}
 	changes.push(...diffAdditionalProperties(toolName, basePath, beforeSchema, afterSchema));
@@ -26522,10 +26660,10 @@ function diffModifiedOutputFields(toolName, beforeProps, afterProps) {
 		if (!(prop in afterProps)) continue;
 		const bProp = beforeProps[prop];
 		const aProp = afterProps[prop];
-		if (!bProp || !aProp) continue;
-		const bType = normalizeType(bProp.type);
-		const aType = normalizeType(aProp.type);
-		if (JSON.stringify(bType) !== JSON.stringify(aType)) changes.push({
+		const bothSchemas = isSchemaObject(bProp) && isSchemaObject(aProp);
+		const bType = normalizeType(isSchemaObject(bProp) ? bProp.type : void 0);
+		const aType = normalizeType(isSchemaObject(aProp) ? aProp.type : void 0);
+		if (bothSchemas && JSON.stringify(bType) !== JSON.stringify(aType)) changes.push({
 			id: `tool.${toolName}.outputSchema.${prop}.typeChanged`,
 			category: "tool",
 			name: toolName,
@@ -26535,6 +26673,21 @@ function diffModifiedOutputFields(toolName, beforeProps, afterProps) {
 			path: `outputSchema.properties.${prop}`,
 			before: bProp.type,
 			after: aProp.type
+		});
+		const rest = (schema) => isSchemaObject(schema) ? canonical({
+			...schema,
+			type: void 0
+		}) : canonical(schema);
+		if (rest(bProp) !== rest(aProp)) changes.push({
+			id: `tool.${toolName}.outputSchema.${prop}.unclassified`,
+			category: "tool",
+			name: toolName,
+			severity: "warning",
+			type: "modified",
+			message: `Output field "${prop}" changed in ${toolName} in a way the diff engine does not classify`,
+			path: `outputSchema.properties.${prop}`,
+			before: bProp,
+			after: aProp
 		});
 	}
 	return changes;
@@ -26551,11 +26704,13 @@ function diffOutputSchemaFields(toolName, beforeOutput, afterOutput) {
 	const beforeProps = propertiesOf(beforeOutput);
 	const afterProps = propertiesOf(afterOutput);
 	const beforeRequired = requiredOf(beforeOutput);
-	return [
+	const changes = [
 		...diffAddedOutputFields(toolName, afterProps, beforeProps, requiredOf(afterOutput)),
 		...diffRemovedOutputFields(toolName, beforeProps, afterProps, beforeRequired),
 		...diffModifiedOutputFields(toolName, beforeProps, afterProps)
 	];
+	changes.push(...unclassifiedKeywords(toolName, "outputSchema", beforeOutput, afterOutput, changes, false));
+	return changes;
 }
 /**
 * Severity ordering for comparison and filtering.
@@ -26631,13 +26786,17 @@ function filterBySeverity(changes, minSeverity) {
 	return changes.filter((c) => SEVERITY_ORDER[c.severity] >= minOrder);
 }
 /**
-* Canonical JSON for structural comparison, independent of key order.
+* Checks whether two entities differ in a field outside the ones the rules compare.
 *
-* @param value - Any JSON-compatible value.
-* @returns Stable string form.
+* @param before - The old entity.
+* @param after - The new entity.
+* @param known - The fields the rules compare.
+* @returns True if any other field differs.
 */
-function canonical(value) {
-	return JSON.stringify(sortKeys(value));
+function differsOutside(before, after, known) {
+	const b = before;
+	const a = after;
+	return [.../* @__PURE__ */ new Set([...Object.keys(b), ...Object.keys(a)])].some((k) => !known.includes(k) && canonical(b[k]) !== canonical(a[k]));
 }
 /**
 * Builds the warning emitted when an entity differs but no rule classified it.
@@ -26720,7 +26879,12 @@ function diffTools(before, after) {
 			before: beforeTool.annotations,
 			after: afterTool.annotations
 		});
-		if (changes.length === countBefore && canonical(beforeTool) !== canonical(afterTool)) changes.push(unclassifiedChange("tool", name));
+		if (differsOutside(beforeTool, afterTool, [
+			"description",
+			"inputSchema",
+			"outputSchema",
+			"annotations"
+		]) || changes.length === countBefore && canonical(beforeTool) !== canonical(afterTool)) changes.push(unclassifiedChange("tool", name));
 	}
 	return changes;
 }
@@ -26792,7 +26956,7 @@ function diffResourceModifications(uri, beforeRes, afterRes) {
 		before: beforeRes.mimeType,
 		after: afterRes.mimeType
 	});
-	if (changes.length === 0 && canonical(beforeRes) !== canonical(afterRes)) changes.push(unclassifiedChange("resource", uri));
+	if (differsOutside(beforeRes, afterRes, ["description", "mimeType"]) || changes.length === 0 && canonical(beforeRes) !== canonical(afterRes)) changes.push(unclassifiedChange("resource", uri));
 	return changes;
 }
 /**
@@ -26881,7 +27045,11 @@ function diffPrompts(before, after) {
 		if (!beforePrompt || !afterPrompt) continue;
 		const modifications = diffPromptModifications(name, beforePrompt, afterPrompt);
 		changes.push(...modifications);
-		if (modifications.length === 0 && canonical(beforePrompt) !== canonical(afterPrompt)) changes.push(unclassifiedChange("prompt", name));
+		const afterArgs = new Map(afterPrompt.arguments.map((a) => [a.name, a]));
+		if (beforePrompt.arguments.some((arg) => {
+			const other = afterArgs.get(arg.name);
+			return other !== void 0 && canonical(arg) !== canonical(other);
+		}) || differsOutside(beforePrompt, afterPrompt, ["description", "arguments"]) || modifications.length === 0 && canonical(beforePrompt) !== canonical(afterPrompt)) changes.push(unclassifiedChange("prompt", name));
 	}
 	return changes;
 }
@@ -40567,7 +40735,7 @@ var StreamableHTTPClientTransport = class {
 };
 // src/version.ts
 /** Version of this action, kept in sync with package.json. */
-const ACTION_VERSION = "0.8.0";
+const ACTION_VERSION = "0.8.1";
 /** Tool identifier written into captured snapshots. */
 const ACTION_TOOL = `mcp-contracts-action/${ACTION_VERSION}`;
 // src/mcp-client.ts
