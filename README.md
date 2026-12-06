@@ -128,6 +128,8 @@ Require a valid detached signature (`.mcpc.sig` next to the baseline, created wi
 
 Remote servers are reached with `url`, optionally over SSE with custom headers. `webhook` POSTs the diff report as JSON to an endpoint when the check completes; delivery failures are logged as warnings and never fail the check.
 
+The webhook must use `https`. Plain `http` is refused except to `localhost`, unless `MCP_WEBHOOK_ALLOW_INSECURE=1` is set in the step's `env`. Redirects are not followed. Set `MCP_WEBHOOK_SECRET` in `env` (from a repository secret) to have the body signed with HMAC-SHA256 in the `X-MCP-Signature` header, so the receiver can reject forged reports.
+
 ```yaml
 - name: Check MCP contract (remote server)
   uses: mcp-contracts/github-action@v0.8.0
