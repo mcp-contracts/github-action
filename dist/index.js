@@ -41011,24 +41011,80 @@ function resolveProjectTransport(project) {
 	};
 	return readMcpConfig(resolveProjectPath(project, server.config), server.name);
 }
-// src/webhook.ts
+/** Environment variable that permits plain-http webhooks to non-loopback hosts. */
+const WEBHOOK_ALLOW_INSECURE_ENV = "MCP_WEBHOOK_ALLOW_INSECURE";
+/** Header carrying the HMAC-SHA256 signature of the request body. */
+const WEBHOOK_SIGNATURE_HEADER = "X-MCP-Signature";
+const LOOPBACK_HOSTS = /* @__PURE__ */ new Set([
+	"localhost",
+	"127.0.0.1",
+	"::1",
+	"[::1]"
+]);
+/**
+* Decides whether a webhook URL may be used.
+*
+* Reports travel over https. Plain http is allowed only to loopback hosts, for
+* local receivers during development, or when explicitly permitted.
+*
+* @param url - The webhook endpoint.
+* @param allowInsecure - Whether plain http to any host is permitted.
+* @returns An error message, or undefined when the URL is acceptable.
+*/
+function rejectUrl(url, allowInsecure) {
+	let parsed;
+	try {
+		parsed = new URL(url);
+	} catch {
+		return `Invalid webhook URL "${url}"`;
+	}
+	if (parsed.protocol === "https:") return void 0;
+	if (parsed.protocol !== "http:") return `Unsupported webhook URL scheme "${parsed.protocol}"; use https`;
+	if (LOOPBACK_HOSTS.has(parsed.hostname) || allowInsecure) return void 0;
+	return `Refusing to send the report over plain http to "${parsed.hostname}"; use https or set ${WEBHOOK_ALLOW_INSECURE_ENV}=1`;
+}
+/**
+* Computes the signature header value for a request body.
+*
+* @param secret - The shared secret.
+* @param body - The exact bytes sent as the request body.
+* @returns "sha256=<hex>" for the receiver to verify with the same secret.
+*/
+function signWebhookBody(secret, body) {
+	return `sha256=${(0, node_crypto.createHmac)("sha256", secret).update(body, "utf-8").digest("hex")}`;
+}
 /**
 * Sends a webhook payload to the given URL via HTTP POST.
 *
-* Never throws — returns a result object indicating success or failure,
-* so a broken receiver cannot fail the contract check itself.
+* Uses Node's built-in `fetch()` with `AbortSignal.timeout()` for timeout
+* handling. Redirects are not followed, so a receiver cannot forward the
+* report elsewhere. When a secret is configured the body is signed with
+* HMAC-SHA256 in the X-MCP-Signature header. Never throws; returns a result
+* object indicating success or failure.
 *
 * @param url - The webhook endpoint URL.
 * @param payload - The webhook payload to send.
+* @param options - Optional configuration (timeout, secret, insecure).
 * @returns A result indicating success or failure.
 */
-async function sendWebhook(url, payload) {
+async function sendWebhook(url, payload, options) {
+	const timeoutMs = options?.timeoutMs ?? 1e4;
+	const secret = options?.secret ?? process.env["MCP_WEBHOOK_SECRET"];
+	const rejection = rejectUrl(url, options?.allowInsecure ?? ["1", "true"].includes(process.env["MCP_WEBHOOK_ALLOW_INSECURE"] ?? ""));
+	if (rejection) return {
+		success: false,
+		error: rejection
+	};
+	const body = JSON.stringify(payload);
+	const headers = { "Content-Type": "application/json" };
+	if (secret) headers[WEBHOOK_SIGNATURE_HEADER] = signWebhookBody(secret, body);
 	try {
 		const response = await fetch(url, {
 			method: "POST",
-			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify(payload),
-			signal: AbortSignal.timeout(1e4)
+			headers,
+			body,
+			redirect: "error",
+			signal: AbortSignal.timeout(timeoutMs)
 		});
 		if (response.ok) return {
 			success: true,
@@ -41042,9 +41098,23 @@ async function sendWebhook(url, payload) {
 	} catch (err) {
 		return {
 			success: false,
-			error: err instanceof Error ? err.message : String(err)
+			error: describeFetchError(err)
 		};
 	}
+}
+/**
+* Produces a readable message for a failed fetch.
+*
+* Node reports most network-level failures as a bare "fetch failed" with the
+* real reason (DNS, refused connection, unexpected redirect) in `cause`.
+*
+* @param err - The thrown value.
+* @returns The message, including the cause when present.
+*/
+function describeFetchError(err) {
+	const message = err instanceof Error ? err.message : String(err);
+	const cause = err instanceof Error ? err.cause : void 0;
+	return cause?.message ? `${message}: ${cause.message}` : message;
 }
 // src/index.ts
 const VALID_SEVERITIES = /* @__PURE__ */ new Set([
