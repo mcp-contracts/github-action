@@ -10,11 +10,11 @@
     "@actions/core": "^3.0.1",
     "@actions/github": "^9.1.1",
     "@mcp-contracts/core": "^0.10.1",
-    "@modelcontextprotocol/sdk": "^1.32.2"
+    "@modelcontextprotocol/sdk": "^1.32.3"
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
-    "tsdown": "^0.23.7",
+    "@types/node": "^26.6.12",
+    "tsdown": "^0.23.10",
     "typescript": "^5.7.0"
   }
 }
